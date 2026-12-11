@@ -2,6 +2,7 @@
 
 import html
 import os
+import time
 
 import requests
 from dotenv import load_dotenv
@@ -19,10 +20,23 @@ def tg_call(method: str, **payload) -> bool:
         print("[TG] TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set — skipping send")
         return False
     url = f"https://api.telegram.org/bot{token}/{method}"
-    resp = requests.post(url, json={"chat_id": chat_id, **payload}, timeout=10)
-    if not resp.ok:
-        print(f"[TG] {method} failed: {resp.status_code} {resp.text}")
-    return resp.ok
+    # Network blips (connection reset, timeouts) and Telegram's 429/5xx pass within seconds:
+    # retry instead of failing the run. 4xx (bad HTML etc.) won't change on retry.
+    for attempt, pause in enumerate((2, 5, 0), 1):
+        try:
+            resp = requests.post(url, json={"chat_id": chat_id, **payload}, timeout=10)
+        except requests.RequestException as exc:
+            print(f"[TG] {method} attempt {attempt}: {exc!r}")
+        else:
+            if resp.ok:
+                return True
+            print(f"[TG] {method} failed: {resp.status_code} {resp.text}")
+            if resp.status_code != 429 and resp.status_code < 500:
+                return False
+            if resp.status_code == 429:
+                pause = max(pause, (resp.json().get("parameters") or {}).get("retry_after", 0))
+        time.sleep(pause)
+    return False
 
 
 def tg_send(text: str, reply_markup: dict | None = None) -> bool:
