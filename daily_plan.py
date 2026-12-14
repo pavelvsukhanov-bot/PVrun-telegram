@@ -2,9 +2,11 @@
 Training plan for today → Telegram, on demand: the user sends "?" to the bot,
 a Cloudflare Worker (telegram_worker/worker.js) starts this workflow.
 
-Recovery data comes from Garmin, or from Tredict if Garmin is unavailable
-(plan_sources.py). Readiness is decided by fixed rules; the LLM only writes the
-session within the limits those rules allow, so recovery always wins a conflict.
+The session is chosen independently of Garmin's plan and scores (coach.py):
+recovery from raw HRV / resting HR / sleep against the athlete's own
+baselines, load from Banister's TRIMP, paces from Daniels' VDOT, the week by
+phase and spacing rules. Garmin's plan for the day is shown for comparison.
+Recovery data comes from Garmin, or from Tredict if Garmin is unavailable.
 
 Usage:
     python daily_plan.py                    # build and send to Telegram
@@ -14,19 +16,19 @@ Usage:
 
 import argparse
 import html
-import re
+import os
 import sys
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
+from statistics import mean
 
+import coach
 import watch_workout
 from cardiac_drift import HARD_TITLE
-from llm import ask_groq
-from plan_sources import Snapshot, garmin_snapshot, hr_zones, local_today, tredict_snapshot
+from garmin_sync import activity_samples
 from garmin_sync import fmt_pace as _pace
+from plan_sources import Snapshot, garmin_client, garmin_snapshot, hr_zones, local_today, tredict_snapshot
 from telegram import tg_send
-
-GOAL = "марафон быстрее 3:00 (темп 4:15/км)"
 
 # Classification of past sessions, calibrated on Aug-Oct 2026 runs. Garmin's
 # own training-effect labels call easy runs in the heat TEMPO/THRESHOLD, so
@@ -107,7 +109,7 @@ def assess(today: date, snap: Snapshot) -> tuple[Readiness, list[str]]:
 
     # A ramp is an injury risk from intensity first: cut quality, keep easy volume
     if snap.acwr:
-        lines.append(f"Нагрузка неделя/месяц: {snap.acwr:.2f}")
+        lines.append(f"Нагрузка 7/42 дня (TRIMP): {snap.acwr:.2f}")
         if snap.acwr > 1.8:
             r.cap("yellow", f"нагрузка за неделю резко выросла ({snap.acwr:.2f})")
         elif snap.acwr > 1.5:
@@ -168,76 +170,76 @@ def assess(today: date, snap: Snapshot) -> tuple[Readiness, list[str]]:
     return r, lines
 
 
-# ── Session choice ───────────────────────────────────────────────────────────
+# ── Session choice (coach.py) ────────────────────────────────────────────────
 
-def allowed_sessions(r: Readiness, z: dict) -> list[str]:
-    easy = f"{z['easy'][0]}–{z['easy'][1]}"
-    if r.level == "yellow":
-        return [f"ЛЁГКИЙ ДЕНЬ: 30–60 мин лёгкого бега, пульс {easy}. Без интервалов и ускорений."]
-    if r.long_ok:
-        return [f"ДЛИТЕЛЬНЫЙ БЕГ (воскресенье): пульс {easy}, не больше чем на 10–15% длиннее последнего длительного."]
-    options = [f"Аэробный бег 45–70 мин, пульс {easy}, в конце 4–6 ускорений по 20 с с полным отдыхом."]
-    if r.quality_ok:
-        options.append(f"Пороговая тренировка: темповые отрезки суммарно 20–30 мин, пульс {z['threshold'][0]}–{z['threshold'][1]}.")
-        options.append(f"Интервалы на МПК: отрезки 2–4 мин, пульс от {z['vo2_min']}, суммарно 12–20 мин работы, отдых трусцой равный отрезку.")
-    return options
+RACE_LOOKBACK_DAYS = 120   # VDOT from a race older than this no longer says much
 
 
-WATCH_CODE_RULES = """Код тренировки для часов. Блоки через «|»:
-префикс w — разминка, c — заминка (у основной работы префикса нет); NxДЛИТ — повторы;
-длительность: число = МИНУТЫ, секунды ОБЯЗАТЕЛЬНО с «s» (ускорения по 20 секунд — 20s, а не 20!);
-после длительности всегда буква зоны: r восстановление, e лёгкая, m средняя, t ПАНО, v МПК;
-«/ДЛИТзона» — отдых между повторами. Только латиница и цифры, без пробелов.
-Примеры: w10e|4x8t/2e|c10e (4×8 мин ПАНО) · w10e|20m|c10e (20 мин в средней зоне) ·
-w15e|5x3v/3r|c10e (5×3 мин МПК) · 50e|6x20sv/90sr (50 мин легко + 6 ускорений по 20 секунд) ·
-120e (длительный 2 часа)"""
+def race_vdot(snap: Snapshot, today: date) -> tuple[float, str] | None:
+    """VDOT of the latest race (flagged as a race on the watch) and a label for it."""
+    races = [a for a in snap.acts if a.get("race") and a["sport"] == "running" and a["km"] >= 5
+             and 0 < (today - a["date"]).days <= RACE_LOOKBACK_DAYS]
+    if not races:
+        return None
+    a = races[-1]
+    return coach.vdot(a["km"] * 1000, a["min"] * 60), f"{a['km']:.1f} км {a['date']:%d.%m}"
 
 
-def build_prompt(today: date, r: Readiness, metrics: list[str], z: dict, snap: Snapshot) -> str:
-    recent = [a for a in snap.acts if (today - a["date"]).days <= 14 and a["date"] < today]
-    history = "\n".join(
-        f"- {WEEKDAYS_SHORT[a['date'].weekday()]} {a['date']:%d.%m}: {a['sport']}, {a['km']:.1f} км, "
-        f"{a['min']:.0f} мин, темп {fmt_pace(a['pace'])}, пульс {a['hr'] or '—'}, "
-        f"нагрузка {a['load'] or 0:.0f}, «{a['title']}»"
-        for a in recent
-    ) or "- нет тренировок"
-    marathons = [a for a in snap.acts if a["sport"] == "running" and a["km"] >= 42
-                 and (today - a["date"]).days <= 365]
-    best = min(marathons, key=lambda a: a["min"]) if marathons else None
-    best_txt = f"{int(best['min'] // 60)}:{int(best['min'] % 60):02d} ({best['date']:%d.%m.%Y})" if best else "нет данных"
-    options = "\n".join(f"{i}. {o}" for i, o in enumerate(allowed_sessions(r, z), 1))
-    context = "\n".join(f"- {c}" for c in snap.context)
+def quality_done(snap: Snapshot, today: date, p: dict | None, z: dict) -> dict[str, date]:
+    """Last date of each quality type (T / M / I) in the last 10 days, from per-second data:
+    pace bands from VDOT when known, else HR zones."""
+    done: dict[str, date] = {}
+    for a in snap.acts:
+        if a["sport"] != "running" or not 0 < (today - a["date"]).days <= 10 or not (is_hard(a) or is_long(a)):
+            continue
+        kind = "T" if is_hard(a) else None     # Tredict (no samples): a hard run counts as threshold
+        if a.get("id"):
+            try:
+                samples = activity_samples(garmin_client(), a["id"])
+                # Pace first; work done to HR targets (e.g. Garmin's sessions) shows in HR instead
+                kind = classify(samples, p, z) or classify(samples, None, z) or (None if is_long(a) else kind)
+            except Exception as exc:
+                print(f"Quality check: details unavailable for {a['id']}: {exc!r}")
+        if kind:
+            done[kind] = max(done.get(kind, date.min), a["date"])
+    return done
 
-    return f"""Ты тренер по бегу. Выбери тренировку на сегодня ({WEEKDAYS[today.weekday()]}, {today:%d.%m.%Y}).
 
-Долгосрочная цель бегуна: {GOAL}. Лучший марафон за год: {best_txt}.
-Это многолетняя цель: тренировки строй от ТЕКУЩЕГО уровня и пульсовых зон, а не от целевого темпа 4:15/км.
-Принципы: восстановление в приоритете; ~80% объёма легко; не больше 2 интенсивных тренировок в неделю;
-прирост недельного объёма не больше 10%.
-Расписание недели: суббота — выходной, воскресенье — длительный бег, ключевые тренировки лучше во вторник и четверг.
+def classify(samples: list[dict], p: dict | None, z: dict) -> str | None:
+    """I / T / M by continuous work (30-s buckets): stretches of ≥2 / ≥5 / ≥10 min, so strides
+    and downhill spikes don't count. Pace bands from VDOT (p), or HR zones when p is None."""
+    buckets: dict[int, list] = {}
+    for x in samples:
+        v = x.get("directGradeAdjustedSpeed") or x.get("directSpeed")
+        if v:
+            buckets.setdefault(int((x.get("sumMovingDuration") or 0) // 30), []).append((v, x.get("directHeartRate") or 0))
+    rows = [(k, mean(v for v, _ in b), mean(h for _, h in b)) for k, b in sorted(buckets.items())]
 
-Состояние после сна (решение по готовности уже принято правилами, НЕ повышай интенсивность):
-{chr(10).join('- ' + m for m in metrics)}
-Готовность: {r.level}. Причины ограничений: {'; '.join(r.reasons + r.limits) or 'нет'}.
-{f"Дополнительно ({snap.source}):{chr(10)}{context}" if context else ""}
+    def minutes(test, min_rep: float) -> float:
+        total, run, prev = 0.0, 0.0, None
+        for k, v, h in rows + [(None, 0, 0)]:
+            if k is not None and test(v, h) and (run == 0 or k == prev + 1):
+                run += 0.5
+            else:
+                total += run if run >= min_rep else 0
+                run = 0.5 if k is not None and test(v, h) else 0
+            prev = k
+        return total
 
-Пульсовые зоны: восстановление до {z['recovery_max']}, лёгкая {z['easy'][0]}–{z['easy'][1]},
-средняя {z['steady'][0]}–{z['steady'][1]}, ПАНО {z['threshold'][0]}–{z['threshold'][1]}, МПК от {z['vo2_min']}.
-
-Тренировки за 14 дней:
-{history}
-
-Разрешённые варианты на сегодня (выбери РОВНО ОДИН, с учётом баланса недели и дня недели):
-{options}
-
-{WATCH_CODE_RULES}
-
-Ответ строго в три строки, без markdown:
-НАЗВАНИЕ: 2–4 слова, например «Порог 2×12», «Лёгкий бег», «Длительный 2 ч»
-ЧАСЫ: код выбранной тренировки
-ЗАМЕТКА: одна короткая фраза, только если сегодня есть что-то особенное именно по данным выше
-(например: сон короче нормы, первая интенсивная после перерыва, нехватка анаэробной нагрузки по Garmin).
-Общие советы про сон, воду, питание, растяжку и самочувствие НЕ писать. Если особенного нет: ЗАМЕТКА: нет"""
+    if p:
+        speed = {k: 1000 / v[0] for k, v in p.items()}
+        if minutes(lambda v, h: v >= 0.97 * speed["v"], 2) >= 6:
+            return "I"
+        if minutes(lambda v, h: v >= 0.97 * speed["t"], 5) >= 12:
+            return "T"
+        if minutes(lambda v, h: v >= 0.96 * speed["m"], 10) >= 15:
+            return "M"
+        return None
+    if minutes(lambda v, h: h >= z["vo2_min"], 2) >= 6:
+        return "I"
+    if minutes(lambda v, h: h >= z["threshold"][0], 5) >= 12:
+        return "T"
+    return None
 
 
 def watch_problem(blocks: list, r: Readiness) -> str | None:
@@ -250,7 +252,7 @@ def watch_problem(blocks: list, r: Readiness) -> str | None:
         return "сегодня только лёгкий бег, без ускорений"
     if not r.quality_ok and minutes("mtv"):
         return "интенсивные отрезки сегодня не разрешены (допустимы только ускорения короче минуты)"
-    limit = 180 if r.long_ok else 35 if r.level == "red" else 75 if r.level == "yellow" else 100
+    limit = 240 if r.long_ok else 35 if r.level == "red" else 75 if r.level == "yellow" else 100
     if total > limit:
         return f"слишком долго: {total:.0f} мин при лимите {limit} мин"
     if minutes("t") > 35:
@@ -269,56 +271,10 @@ def checked_code(code: str, r: Readiness) -> tuple[list | None, str | None]:
     return (None, problem) if problem else (blocks, None)
 
 
-def field_value(name: str, answer: str) -> str:
-    m = re.search(rf"^\s*{name}:\s*(.*?)\s*$", answer, re.M)
-    return m.group(1).strip().strip("«»\"`") if m else ""
-
-
-@dataclass
-class Session:
-    title: str
-    code: str | None = None
-    blocks: list | None = None
-    note: str | None = None
-    problem: str | None = None    # why there is no watch code
-
-
-def choose_session(prompt: str, r: Readiness, z: dict) -> Session:
-    """LLM picks one allowed session as title + watch code + optional note.
-
-    The code is the session itself: it is checked against today's rules, gets
-    one LLM retry if malformed or too hard, otherwise the session is dropped.
-    """
-    answer = ask_groq(prompt, max_tokens=3000)
-    note = field_value("ЗАМЕТКА", answer)
-    s = Session(field_value("НАЗВАНИЕ", answer) or "Тренировка",
-                note=None if note.lower() in ("", "нет", "-", "—") else note)
-    code = field_value("ЧАСЫ", answer)
-    s.blocks, s.problem = checked_code(code, r)
-    if s.problem:
-        print(f"Watch code rejected ({code!r}): {s.problem}; retrying", file=sys.stderr)
-        code = ask_groq(f"""Тренировка «{s.title}». Разрешено сегодня:
-{chr(10).join(allowed_sessions(r, z))}
-
-Код «{code}» неверен: {s.problem}.
-{WATCH_CODE_RULES}
-Напиши ТОЛЬКО исправленный код одной строкой, без пояснений.""", max_tokens=1500).strip().strip("`")
-        s.blocks, s.problem = checked_code(code, r)
-    if s.problem:
-        print(f"Watch code rejected again ({code!r}): {s.problem}", file=sys.stderr)
-    else:
-        s.code = code
-    return s
-
-
 # ── Message ──────────────────────────────────────────────────────────────────
 
 def esc(s: str) -> str:
     return html.escape(s, quote=False)
-
-
-# Garmin training-effect labels of plan sessions that are fine on an easy day
-EASY_PLAN_LABELS = {"AEROBIC_BASE", "RECOVERY", "UNKNOWN", ""}
 
 
 def watch_button(code: str) -> dict:
@@ -326,41 +282,28 @@ def watch_button(code: str) -> dict:
     return {"inline_keyboard": [[{"text": "⌚ Отправить на часы", "callback_data": f"W:{code}"}]]}
 
 
-def plan_lines(snap: Snapshot, r: Readiness, z: dict) -> tuple[list[str], dict | None]:
-    """Today's Garmin plan, passed through the recovery gate.
-
-    The plan (already on the watch) sets the schedule; the bot only steps in
-    when recovery says so: a hard or long session on a yellow day is swapped
-    for an easy run (with a watch button), a red day cancels everything.
-    """
-    lines = [f"📋 <b>По плану Garmin</b> ({esc(snap.plan_info)})"]
-    keyboard = None
-    if not snap.plan_today:
-        return lines + ["Отдых."], None
-    for s in snap.plan_today:
-        desc = esc(" · ".join(x for x in (s["name"], s["desc"], f"≈{s['min']} мин" if s["min"] else "") if x))
-        if s["sport"] != "running":
-            lines.append(f"➕ <s>{desc}</s> — сегодня пропусти" if r.level == "red" else f"➕ {desc}")
-        elif r.level == "red":
-            lines += [f"<s>{desc}</s>", f"🛌 Вместо неё отдых или 20–30 мин совсем легко, пульс до {z['recovery_max']}."]
-        elif r.level == "yellow" and (s["long"] or s["label"] not in EASY_PLAN_LABELS):
-            minutes = min(max(round(s["min"] * 0.6), 30), 60) if s["long"] else 40
-            blocks, problem = checked_code(f"{minutes}e", r)
-            lines += [f"<s>{desc}</s>", f"🔄 Замена: {minutes} мин легко, пульс {z['easy'][0]}–{z['easy'][1]}"]
-            if blocks:
-                keyboard = watch_button(f"{minutes}e")
-        else:
-            lines.append(f"🏃 {desc}")
-            if r.level == "yellow":
-                lines.append("Держи пульс в нижней части зоны.")
-    return lines, keyboard
+GARMIN_KIND = {"LACTATE_THRESHOLD": "T", "TEMPO": "T", "VO2MAX": "I", "ANAEROBIC_CAPACITY": "I", "SPEED": "I"}
 
 
-def session_lines(s: Session, z: dict) -> list[str]:
-    total = sum(b.total for b in s.blocks) // 60
-    return [f"🏃 <b>{esc(s.title)}</b> · ≈{total} мин",
-            *(esc(line) for line in watch_workout.describe_lines(s.blocks, z)),
-            *([f"💡 {esc(s.note)}"] if s.note else [])]
+def kind_of(blocks: list, long_run: bool) -> str:
+    if long_run:
+        return "long"
+    zones = {b.zone for b in blocks if b.seconds >= 60}
+    return "I" if "v" in zones else "T" if "t" in zones else "M" if "m" in zones else "easy"
+
+
+def garmin_line(snap: Snapshot, ours: str | None) -> str | None:
+    """Garmin's plan and score for the day, next to the independent choice."""
+    parts = [esc(snap.garmin_readiness)] if snap.garmin_readiness else []
+    runs = [x for x in snap.plan_today if x["sport"] == "running"]
+    if snap.plan_info:
+        if not runs:
+            parts.append("по плану отдых")
+        for x in runs:
+            theirs = "long" if x["long"] else GARMIN_KIND.get(x["label"], "easy")
+            same = "" if ours is None else " — совпадает по типу" if theirs == ours else " — тип другой"
+            parts.append(f"«{esc(x['name'])}»" + (f" ≈{x['min']} мин" if x["min"] else "") + same)
+    return f"📋 Garmin: {'; '.join(parts)}" if parts else None
 
 
 def build_message(today: date, label: str, summary: str, r: Readiness, body: list[str], notes: list[str],
@@ -401,16 +344,17 @@ def main() -> None:
     today = args.date or local_today()
     notes: list[str] = []
     snap = load_snapshot(today, args.source, notes)
+    if args.date:   # testing a past day: plan it as that morning, before its run
+        snap.acts = [a for a in snap.acts if a["date"] < today]
     zones, zones_note = hr_zones(snap.lt_hr)
     if zones_note:
         notes.append(zones_note)
 
-    readiness, metrics = assess(today, snap)
-    summary = " · ".join(s.short for s in snap.signals if s.short)
+    readiness, _ = assess(today, snap)
+    summary = " · ".join(sig.short for sig in snap.signals if sig.short)
     label = "😴 <b>выходной</b>" if readiness.day_off else LEVEL_LABEL[readiness.level]
-    keyboard = None
+    keyboard, ours = None, None
 
-    # Rest days, race days and finished days need no LLM: nothing to choose
     race_today = next((x for x in snap.races if x["date"] == today), None)
     if race_today:
         label, body = "🏁 <b>старт</b>", [f"Сегодня {esc(race_today['title'])}. Удачи!"]
@@ -422,28 +366,36 @@ def main() -> None:
         label, body = "✅ <b>сделано</b>", ["Тренировка сегодня уже выполнена."]
         readiness.reasons.clear()   # limits for a finished day are irrelevant
         readiness.limits.clear()
-    elif snap.plan_info:
-        # Garmin plan sets the schedule; only recovery signals apply, not the bot's own spacing rules
-        body, keyboard = plan_lines(snap, readiness, zones)
     elif readiness.level == "red":
         body = [f"Отдых или 20–30 мин совсем легко, пульс до {zones['recovery_max']}."]
+        ours = "rest"
     else:
-        try:
-            session = choose_session(build_prompt(today, readiness, metrics, zones, snap), readiness, zones)
-        except RuntimeError as exc:   # Groq down: the rules already decided what is safe
-            session = Session("Тренировка", problem=str(exc))
-        if session.code:
-            body = session_lines(session, zones)
-            keyboard = watch_button(session.code)
-        else:
-            body = [f"🏃 {esc(allowed_sessions(readiness, zones)[0])}",
-                    f"<i>Без кнопки для часов: {esc(session.problem or 'нет кода')}</i>"]
+        rv = race_vdot(snap, today)
+        p = coach.paces(rv[0]) if rv else None
+        plan = coach.session(today, snap.acts, readiness.level, readiness.quality_ok, readiness.long_ok,
+                             quality_done(snap, today, p, zones), p)
+        blocks, problem = checked_code(plan.code, readiness)
+        if blocks:
+            total = sum(b.total for b in blocks) // 60
+            ours = kind_of(blocks, readiness.long_ok)
+            body = [f"🏃 <b>{esc(plan.title)}</b> · ≈{total} мин",
+                    *(esc(x) for x in watch_workout.describe_lines(blocks, zones, p)),
+                    f"<i>{esc('; '.join(plan.why))}" + (f"; темп по VDOT {rv[0]:.0f} ({esc(rv[1])})" if rv else "") + "</i>"]
+            keyboard = watch_button(plan.code)
+        else:   # a rule bug, not a user problem: fall back to the safe option
+            print(f"Coach code rejected ({plan.code!r}): {problem}", file=sys.stderr)
+            body = [f"🏃 Лёгкий бег 40 мин, пульс {zones['easy'][0]}–{zones['easy'][1]}."]
+    garmin = garmin_line(snap, ours)
+    if garmin:
+        body.append(garmin)
 
-    # On Garmin plan days the bot's own intensity rules do not apply, so they are not shown either
-    message = build_message(today, label, summary, readiness, body, notes, show_limits=not snap.plan_info)
+    message = build_message(today, label, summary, readiness, body, notes)
     if args.dry_run:
-        print(message)
-        print(f"[button] {keyboard['inline_keyboard'][0][0]['callback_data'] if keyboard else 'нет'}")
+        if os.environ.get("CI"):   # Actions logs of this public repo are public: no health data there
+            print(f"Plan built ({len(message)} chars), button: {'yes' if keyboard else 'no'}.")
+        else:
+            print(message)
+            print(f"[button] {keyboard['inline_keyboard'][0][0]['callback_data'] if keyboard else 'нет'}")
         return
     if not tg_send(message, keyboard):
         sys.exit("Failed to send plan to Telegram")

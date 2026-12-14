@@ -97,13 +97,20 @@ def describe(blocks: list[Block]) -> str:
     return " → ".join(out) + f" · всего ≈{sum(b.total for b in blocks) // 60} мин"
 
 
-def describe_lines(blocks: list[Block], z: dict) -> list[str]:
-    """One line per block with HR ranges — the workout as it goes to the watch."""
+def describe_lines(blocks: list[Block], z: dict, paces: dict | None = None) -> list[str]:
+    """One line per block with HR ranges — the workout as it goes to the watch —
+    and, when known, the pace for the zone (paces: zone → (fast, slow) s/km)."""
+    def pace(zone: str) -> str:
+        if not paces or zone not in paces:
+            return ""
+        fast, slow = (f"{round(x) // 60}:{round(x) % 60:02d}" for x in paces[zone])
+        return f" (≈{fast}/км)" if fast == slow else f" ({fast}–{slow}/км)"
+
     def part(seconds: int, zone: str) -> str:
         if seconds < NO_TARGET_BELOW_S:
             return f"{_dur_ru(seconds)} ускорение"
         lo, hi = hr_range(zone, z)
-        return f"{_dur_ru(seconds)} {ZONE_RU[zone]} {lo}–{hi}"
+        return f"{_dur_ru(seconds)} {ZONE_RU[zone]} {lo}–{hi}{pace(zone)}"
     lines = []
     for b in blocks:
         prefix = {"warmup": "разминка ", "cooldown": "заминка ", "main": ""}[b.kind]

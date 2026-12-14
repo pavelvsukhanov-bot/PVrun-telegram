@@ -55,8 +55,6 @@ def local_today() -> date:
     return local_date_at(datetime.now(timezone.utc), local_offset())
 
 PHASE_RU = {"BASE": "база", "BUILD": "развитие", "PEAK": "пик", "TAPER": "подводка", "TARGET_EVENT_DAY": "старт"}
-READINESS_RU = {"PRIME": "отличная", "HIGH": "высокая", "MODERATE": "средняя", "LOW": "низкая", "POOR": "очень низкая"}
-HRV_STATUS_RU = {"BALANCED": "в норме", "UNBALANCED": "нестабильна", "LOW": "низкая", "POOR": "очень низкая"}
 
 
 @dataclass
@@ -73,8 +71,8 @@ class Snapshot:
     source: str
     acts: list[dict]                                     # all sports, oldest first
     signals: list[Signal] = field(default_factory=list)
-    acwr: float | None = None
-    context: list[str] = field(default_factory=list)     # extra facts for the LLM
+    acwr: float | None = None                            # acute:chronic load
+    garmin_readiness: str = ""                           # Garmin's own score, for comparison only
     lt_hr: int | None = None                             # lactate threshold HR
     plan_info: str = ""                                  # active Garmin plan today, e.g. "база, нед. 1/25"
     plan_today: list[dict] = field(default_factory=list) # Garmin plan sessions for today (empty = rest)
@@ -91,12 +89,9 @@ def fmt_hhmm(seconds: float) -> str:
     return f"{h}:{m:02d}"
 
 
-def fmt_hms(seconds: float) -> str:
-    s = round(seconds)
-    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
-
-
 # ── Shared thresholds ────────────────────────────────────────────────────────
+
+SLEEP_NORM_S = 7.5 * 3600   # adults 7–9 h (NSF / AASM); athletes in heavy training nearer the top
 
 def missing(what: str) -> Signal:
     return Signal(f"{what}: нет данных за ночь", "yellow", f"нет данных: {what.lower()} — синхронизируй часы",
@@ -142,37 +137,33 @@ def garmin_snapshot(today: date) -> Snapshot:
             "min":   sec / 60,
             "pace":  sec / km if km else None,
             "hr":    round(a["averageHR"]) if a.get("averageHR") else None,
+            "max_hr": a.get("maxHR"),
             "load":  a.get("activityTrainingLoad"),
+            "id":    a.get("activityId"),
+            "race":  (a.get("eventType") or {}).get("typeKey") == "race",
         })
     snap = Snapshot("Garmin", sorted(acts, key=lambda a: a["date"]))
 
-    # Readiness at wake-up, not the one recomputed after today's run
+    # Recovery from raw measurements against the athlete's own baselines (coach.py has
+    # the methods); Garmin's readiness score is shown for comparison only
+    import coach   # here: coach → plan_check → plan_sources
     wake = [x for x in c.get_training_readiness(d) or [] if x.get("inputContext") == "AFTER_WAKEUP_RESET"]
     if wake:
-        score, level = wake[0].get("score"), wake[0].get("level")
-        text = f"Готовность Garmin: {score} — {READINESS_RU.get(level, level)}"
-        short = f"готовность {score}"
-        if level == "POOR":
-            snap.signals.append(Signal(text, "red", f"готовность Garmin очень низкая ({score})", short=short))
-        elif level == "LOW":
-            snap.signals.append(Signal(text, "yellow", f"готовность Garmin низкая ({score})", short=short))
-        else:
-            snap.signals.append(Signal(text, short=short))
-    else:
-        snap.signals.append(missing("Готовность Garmin"))
+        snap.garmin_readiness = f"готовность {wake[0].get('score')}"
 
-    hrv = (c.get_hrv_data(d) or {}).get("hrvSummary") or {}
-    base = hrv.get("baseline") or {}
-    if hrv.get("lastNightAvg") and base.get("balancedLow"):
-        night, week = hrv["lastNightAvg"], hrv.get("weeklyAvg")
-        low, high, floor = base["balancedLow"], base.get("balancedUpper"), base.get("lowUpper") or 0
-        text = (f"ВСР: {night} мс, за неделю {week} (норма {low}–{high}), "
-                f"{HRV_STATUS_RU.get(hrv.get('status'), hrv.get('status'))}")
-        short = f"ВСР {night} ({low}–{high})"
-        if night < floor or hrv.get("status") == "POOR":
-            snap.signals.append(Signal(text, "red", f"ВСР {night} мс — ниже твоего нижнего порога {floor}", short=short))
-        elif night < low or (week and week < low):
-            snap.signals.append(Signal(text, "yellow", f"ВСР ниже нормы ({night} при норме от {low})", warning=True, short=short))
+    nights = {date.fromisoformat(x["calendarDate"]): x["lastNightAvg"]
+              for x in (c.get_hrv_data_range((today - timedelta(70)).isoformat(), d) or {}).get("hrvSummaries") or []
+              if x.get("lastNightAvg")}
+    h = coach.hrv(nights, today)
+    if h:
+        text = f"ВСР: {h.night:.0f} мс, 7 дней {h.week:.0f} (твоя норма {h.low:.0f}–{h.high:.0f})"
+        short = f"ВСР {h.night:.0f}, 7 дн. {h.week:.0f} ({h.low:.0f}–{h.high:.0f})"
+        if h.week_low and h.night_low:
+            snap.signals.append(Signal(text, "red", f"ВСР низкая и ночью, и за 7 дней ({h.week:.0f} при норме от {h.low:.0f})", short=short))
+        elif h.week_low:
+            snap.signals.append(Signal(text, "yellow", f"ВСР за 7 дней ниже нормы ({h.week:.0f} при норме от {h.low:.0f})", warning=True, short=short))
+        elif h.night_low:
+            snap.signals.append(Signal(text, "yellow", f"ВСР за ночь сильно ниже нормы ({h.night:.0f})", warning=True, short=short))
         else:
             snap.signals.append(Signal(text, short=short))
     else:
@@ -181,46 +172,20 @@ def garmin_snapshot(today: date) -> Snapshot:
     sleep = (c.get_sleep_data(d) or {}).get("dailySleepDTO") or {}
     if sleep.get("sleepTimeSeconds"):
         sec = sleep["sleepTimeSeconds"]
-        need = ((sleep.get("sleepNeed") or {}).get("actual") or 480) * 60
-        score = ((sleep.get("sleepScores") or {}).get("overall") or {}).get("value")
-        text = (f"Сон: {fmt_hm(sec)} (нужно {fmt_hm(need)}), оценка {score}; "
-                f"глубокий {fmt_hm(sleep.get('deepSleepSeconds') or 0)}, REM {fmt_hm(sleep.get('remSleepSeconds') or 0)}")
-        snap.signals.append(sleep_signal(sec, need, text, score))
+        snap.signals.append(sleep_signal(sec, SLEEP_NORM_S, f"Сон: {fmt_hm(sec)} (норма от {fmt_hm(SLEEP_NORM_S)})"))
     else:
         snap.signals.append(missing("Сон"))
 
-    stats = c.get_stats(d) or {}
-    if stats.get("restingHeartRate") and stats.get("lastSevenDaysAvgRestingHeartRate"):
-        snap.signals.append(rhr_signal(stats["restingHeartRate"], stats["lastSevenDaysAvgRestingHeartRate"]))
-    if stats.get("bodyBatteryAtWakeTime"):
-        snap.signals.append(Signal(f"Body Battery утром: {stats['bodyBatteryAtWakeTime']}"))
+    rhr = {date.fromisoformat(x["calendarDate"]): x["value"]
+           for x in c.get_rhr_daily((today - timedelta(30)).isoformat(), d) or [] if x.get("value")}
+    base = [v for k, v in rhr.items() if k < today]
+    if today in rhr and len(base) >= 7:
+        snap.signals.append(rhr_signal(rhr[today], mean(base)))
+    rest = mean(base) if base else 50
+    hr_max = max((a.get("max_hr") or 0 for a in acts), default=0)
+    if hr_max > rest + 40:
+        snap.acwr = coach.load_ratio(snap.acts, today, rest, hr_max)
 
-    # Context only: useful for choosing the session, not for limiting it
-    try:
-        ts = c.get_training_status(d) or {}
-        status = next(iter(((ts.get("mostRecentTrainingStatus") or {}).get("latestTrainingStatusData") or {}).values()), {})
-        snap.acwr = (status.get("acuteTrainingLoadDTO") or {}).get("dailyAcuteChronicWorkloadRatio")
-        if status.get("trainingStatusFeedbackPhrase"):
-            snap.context.append(f"Тренировочный статус Garmin: {status['trainingStatusFeedbackPhrase']}")
-        balance = next(iter(((ts.get("mostRecentTrainingLoadBalance") or {}).get("metricsTrainingLoadBalanceDTOMap") or {}).values()), {})
-        if balance.get("trainingBalanceFeedbackPhrase"):
-            snap.context.append(
-                f"Баланс нагрузки за 4 недели (Garmin): {balance['trainingBalanceFeedbackPhrase']} — "
-                f"аэробная лёгкая {balance.get('monthlyLoadAerobicLow', 0):.0f}, аэробная интенсивная "
-                f"{balance.get('monthlyLoadAerobicHigh', 0):.0f}, анаэробная {balance.get('monthlyLoadAnaerobic', 0):.0f}")
-        vo2 = ((ts.get("mostRecentVO2Max") or {}).get("generic") or {})
-        if vo2.get("vo2MaxPreciseValue") or vo2.get("vo2MaxValue"):
-            snap.context.append(f"МПК (VO2max) по Garmin: {vo2.get('vo2MaxPreciseValue') or vo2.get('vo2MaxValue')}")
-    except Exception as exc:
-        print(f"Garmin training status unavailable: {exc!r}")
-    try:
-        p = c.get_race_predictions() or {}
-        if p.get("timeMarathon"):
-            snap.context.append(
-                f"Прогноз Garmin: 5 км {fmt_hms(p['time5K'])}, 10 км {fmt_hms(p['time10K'])}, "
-                f"полумарафон {fmt_hms(p['timeHalfMarathon'])}, марафон {fmt_hms(p['timeMarathon'])}")
-    except Exception as exc:
-        print(f"Garmin race predictions unavailable: {exc!r}")
     try:
         lt = (c.get_lactate_threshold() or {}).get("speed_and_heart_rate") or {}
         snap.lt_hr = lt.get("heartRate")
