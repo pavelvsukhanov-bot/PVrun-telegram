@@ -1,5 +1,5 @@
 # Pinned: Garmin auth changes often between releases. Upgrade deliberately
 # and re-run setup_tokens.py locally before bumping this.
-garminconnect==0.3.17
+garminconnect==0.3.22
 python-dotenv>=1.0.0
 requests>=2.31.0
