@@ -8,6 +8,7 @@ Usage:
 """
 
 import argparse
+import atexit
 import json
 import os
 import sys
@@ -59,6 +60,30 @@ def _prompt_mfa() -> str:
     return input("Enter MFA/2FA code from your Garmin authenticator app: ").strip()
 
 
+def _save_refreshed_tokens(client: Garmin) -> None:
+    """Writes the tokens to GARMINTOKENS_OUT when Garmin issued new ones during this run.
+
+    A token refresh also brings a new refresh token with a fresh expiry. CI stores
+    it back into the GARMINTOKENS secret, so the tokens don't age out every few
+    months (which needs a manual login with MFA). Never prints the tokens.
+    """
+    out = os.environ.get("GARMINTOKENS_OUT")
+    if not out:
+        return
+    try:
+        tokens = json.loads(client.client.dumps())
+        if not (tokens.get("di_token") and tokens.get("di_refresh_token")):
+            return
+        if tokens == json.loads(os.environ.get("GARMINTOKENS") or "{}"):
+            return
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(tokens))
+        print("Garmin issued new tokens: saved for the GARMINTOKENS secret.")
+    except Exception as exc:
+        print(f"New Garmin tokens not saved: {type(exc).__name__}")   # the message could quote tokens
+
+
 def login(tokenstore: str | None = None) -> Garmin:
     email = os.environ.get("GARMIN_EMAIL")
     password = os.environ.get("GARMIN_PASSWORD")
@@ -74,6 +99,7 @@ def login(tokenstore: str | None = None) -> Garmin:
         _auth_exit(f"Rate limited by Garmin: {exc}")
     except GarminConnectConnectionError as exc:
         sys.exit(f"Connection error: {exc}")
+    atexit.register(_save_refreshed_tokens, client)   # at exit: refreshes can happen mid-run too
     return client
 
 

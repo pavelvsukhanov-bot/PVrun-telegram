@@ -51,6 +51,26 @@ jobs:
           ARCHIVE_TOKEN:       ${{ secrets.ARCHIVE_TOKEN }}
           TELEGRAM_BOT_TOKEN:  ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID:    ${{ secrets.TELEGRAM_CHAT_ID }}
+          GARMINTOKENS_OUT:    ${{ runner.temp }}/garmin_tokens.json   # new tokens, if Garmin issued any
+
+      # A token refresh brings a new refresh token with a fresh expiry: keep it in the
+      # secret, or the stored one ages out every few months and a login with MFA is needed.
+      # Needs SECRETS_PAT: a fine-grained token with "Secrets: read and write" on this repo.
+      - name: Save refreshed Garmin tokens
+        if: always()
+        env:
+          GH_TOKEN:     ${{ secrets.SECRETS_PAT }}
+          TOKENS_FILE:  ${{ runner.temp }}/garmin_tokens.json
+        run: |
+          [ -s "$TOKENS_FILE" ] || exit 0
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::SECRETS_PAT is not set: new Garmin tokens were not saved"
+          elif gh secret set GARMINTOKENS --repo "$GITHUB_REPOSITORY" < "$TOKENS_FILE"; then
+            echo "GARMINTOKENS updated."
+          else
+            echo "::warning::Could not update GARMINTOKENS (SECRETS_PAT expired or lacks Secrets: write?)"
+          fi
+          rm -f "$TOKENS_FILE"
 
       # Exit code 2 = Garmin rejected tokens / wants MFA / rate-limited.
       # Retrying only prolongs Garmin's 429 block, so alert once and stop the schedule.
