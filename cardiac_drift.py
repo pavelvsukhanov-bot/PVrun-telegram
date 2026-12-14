@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass
 from statistics import mean, median, pstdev
 
-from garminconnect.activity_details import parse_activity_detail_metrics
+from garmin_sync import activity_samples
 
 WARMUP_S = 600
 MIN_ANALYZED_S = 30 * 60      # 40+ minute runs: shorter ones are over before drift shows
@@ -116,8 +116,7 @@ def analyze(samples: list[dict], title: str = "", km: float = 0, easy_max_hr: fl
 def for_activity(client, activity_id, title: str = "", km: float = 0, easy_max_hr: float | None = None) -> Drift | None:
     """Drift of one Garmin activity; None if its detail data is unavailable."""
     try:
-        return analyze(parse_activity_detail_metrics(client.get_activity_details(str(activity_id))),
-                       title, km, easy_max_hr)
+        return analyze(activity_samples(client, activity_id), title, km, easy_max_hr)
     except Exception as exc:
         print(f"Cardiac drift unavailable for {activity_id}: {exc!r}")
         return None

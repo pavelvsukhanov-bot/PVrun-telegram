@@ -1,10 +1,10 @@
 name: Garmin → Telegram
 
 on:
-  # Fallback only: GitHub delays/drops scheduled runs (in practice every 3-9 h).
-  # Off-peak minutes are dropped less often than :00/:30.
+  # Fallback only, if cron-job.org stops: GitHub delays/drops scheduled runs
+  # (in practice every 3-9 h). Off-peak minutes are dropped less often than :00/:30.
   schedule:
-    - cron: '7,37 * * * *'
+    - cron: '37 * * * *'
   # Main trigger: cron-job.org calls the workflow_dispatch API every 15 min.
   workflow_dispatch:
 
@@ -29,6 +29,7 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.13'   # garminconnect >=0.3.3 requires Python >=3.12
+          cache: 'pip'
 
       - name: Install dependencies
         run: pip install -r requirements.txt

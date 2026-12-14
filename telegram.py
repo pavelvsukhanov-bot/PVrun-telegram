@@ -7,6 +7,7 @@ import time
 import requests
 from dotenv import load_dotenv
 
+from garmin_sync import fmt_pace
 from running_dynamics import color
 
 load_dotenv()
@@ -52,10 +53,7 @@ def format_run(row, drift_text: str | None = None, weather_line: str | None = No
     """Run card. drift_text: Pa:HR or why drift was not measured; weather_line: observed heat (WBGT);
     threshold_lines: advice to revise the lactate threshold (only when there is evidence)."""
     def pace(s):
-        if not s:
-            return "—"
-        m, sec = divmod(int(s), 60)
-        return f"{m}:{sec:02d} /km"
+        return fmt_pace(s, " /km")
 
     def val(v, unit="", decimals=1):
         if v is None:

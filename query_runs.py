@@ -1,6 +1,7 @@
 """Quick analysis queries against garmin.db."""
 
 from db import get_conn
+from garmin_sync import fmt_pace
 
 
 def print_recent(n: int = 20) -> None:
@@ -16,7 +17,7 @@ def print_recent(n: int = 20) -> None:
     print(f"{'Date':<12} {'Dist':>7} {'Pace':>8} {'HR':>4} {'kcal':>5}  Name")
     print("-" * 60)
     for r in rows:
-        pace = _fmt_pace(r["avg_pace_s_km"])
+        pace = fmt_pace(r["avg_pace_s_km"], "/km")
         print(f"{r['start_time'][:10]:<12} {r['km']:>6.2f}k {pace:>8} {r['avg_hr'] or '—':>4} {r['calories'] or '—':>5}  {r['name']}")
 
 
@@ -37,12 +38,6 @@ def monthly_summary() -> None:
     for r in rows:
         print(f"{r['month']:<8} {r['runs']:>5} {r['total_km']:>9} {r['avg_hr'] or '—':>7}")
 
-
-def _fmt_pace(s: float | None) -> str:
-    if not s:
-        return "—"
-    m, sec = divmod(int(s), 60)
-    return f"{m}:{sec:02d}/km"
 
 
 if __name__ == "__main__":

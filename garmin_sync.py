@@ -9,6 +9,7 @@ Usage:
 
 import argparse
 import atexit
+import functools
 import json
 import os
 import sys
@@ -22,6 +23,7 @@ from garminconnect import (
     GarminConnectConnectionError,
     GarminConnectTooManyRequestsError,
 )
+from garminconnect.activity_details import parse_activity_detail_metrics
 
 from db import get_conn, init_db
 
@@ -199,11 +201,23 @@ def fetch_activities(client: Garmin, start: date, end: date) -> list[dict]:
     return all_activities
 
 
-def fmt_pace(seconds_per_km: float | None) -> str:
+def fmt_pace(seconds_per_km: float | None, unit: str = "") -> str:
+    """"5:21" + unit; "—" when unknown."""
     if not seconds_per_km:
         return "—"
     m, s = divmod(int(seconds_per_km), 60)
-    return f"{m}:{s:02d}/km"
+    return f"{m}:{s:02d}{unit}"
+
+
+def activity_samples(client: Garmin, activity_id) -> list[dict]:
+    """Detail samples of one activity. Cached for the process: drift, threshold and
+    marathon-pace checks read the same run, and every request counts toward Garmin's limits."""
+    return _samples(client, str(activity_id))
+
+
+@functools.lru_cache(maxsize=32)
+def _samples(client: Garmin, activity_id: str) -> list[dict]:
+    return parse_activity_detail_metrics(client.get_activity_details(activity_id))
 
 
 def main() -> None:
@@ -230,10 +244,7 @@ def main() -> None:
     for act in runs:
         row = parse_activity(act)
         if upsert_run(row):
-            new_count += 1
-            dist_km = (row["distance_m"] or 0) / 1000
-            pace = fmt_pace(row["avg_pace_s_km"])
-            print(f"  + {row['start_time'][:10]}  {dist_km:.2f} km  {pace}  HR {row['avg_hr']}  \"{row['name']}\"")
+            new_count += 1   # no run data in the log: Actions logs of this public repo are public
 
     print(f"\nDone. {new_count} new runs added to garmin.db.")
 

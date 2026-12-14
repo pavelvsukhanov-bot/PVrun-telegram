@@ -23,6 +23,7 @@ import watch_workout
 from cardiac_drift import HARD_TITLE
 from llm import ask_groq
 from plan_sources import Snapshot, garmin_snapshot, hr_zones, local_today, tredict_snapshot
+from garmin_sync import fmt_pace as _pace
 from telegram import tg_send
 
 GOAL = "марафон быстрее 3:00 (темп 4:15/км)"
@@ -86,10 +87,7 @@ def is_long(run: dict) -> bool:
 
 
 def fmt_pace(s: float | None) -> str:
-    if not s:
-        return "—"
-    m, sec = divmod(int(s), 60)
-    return f"{m}:{sec:02d}/км"
+    return _pace(s, "/км")
 
 
 def assess(today: date, snap: Snapshot) -> tuple[Readiness, list[str]]:

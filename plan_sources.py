@@ -276,13 +276,20 @@ def garmin_plan(c, today: date) -> tuple[str, list[dict]]:
 
 
 def garmin_races(c, today: date, back: int = 15, ahead: int = 2) -> list[dict]:
-    """Race events from the Garmin calendar, from `back` days ago to `ahead` days ahead."""
+    """Race events from the Garmin calendar, from `back` days ago to `ahead` days ahead.
+
+    Garmin clears isRace once the event date has passed, so a past event with a
+    target distance counts as a race too.
+    """
     months = {(d.year, d.month) for d in (today + timedelta(days=k) for k in range(-back, ahead + 1))}
     races = {}
     for y, m in months:
         for i in (c.get_scheduled_workouts(y, m) or {}).get("calendarItems", []):
-            if i.get("itemType") == "event" and i.get("isRace") and i.get("date"):
-                day = date.fromisoformat(i["date"])
+            if i.get("itemType") != "event" or not i.get("date"):
+                continue
+            day = date.fromisoformat(i["date"])
+            past = day < date.today() and ((i.get("completionTarget") or {}).get("value") or 0) > 0
+            if i.get("isRace") or past:
                 if -back <= (day - today).days <= ahead:
                     races[(day, i.get("title"))] = {
                         "date": day, "title": i.get("title") or "старт",

@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from statistics import mean, median
 
-from garminconnect.activity_details import parse_activity_detail_metrics
+from garmin_sync import activity_samples, fmt_pace as _pace
 
 LOOKBACK_DAYS = 42
 REP_SPEED = 0.88        # work interval: at least this share of threshold speed
@@ -57,8 +57,8 @@ class Rep:
 
 
 def fmt_pace(v: float) -> str:
-    s = round(1000 / v)
-    return f"{s // 60}:{s % 60:02d}"
+    """Pace of a speed in m/s."""
+    return _pace(round(1000 / v))
 
 
 def current(client) -> Threshold | None:
@@ -123,7 +123,7 @@ def check(client, today: date, lt: Threshold, rest_hr: float, wbgt_by_id: dict |
         if (a.get("maxHR") or 0) < lt.hr - MAX_HR_GAP:
             continue    # never got near threshold: skip the detail download
         try:
-            reps = work_reps(parse_activity_detail_metrics(client.get_activity_details(str(a["activityId"]))), lt)
+            reps = work_reps(activity_samples(client, a["activityId"]), lt)
         except Exception as exc:
             print(f"Threshold check: details unavailable for {a['activityId']}: {exc!r}")
             continue

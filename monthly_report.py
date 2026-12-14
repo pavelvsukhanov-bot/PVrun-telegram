@@ -21,6 +21,7 @@ import weather
 from db import get_conn
 from llm import ask_groq
 from running_dynamics import color   # same colours as the run card and Garmin Connect
+from garmin_sync import fmt_pace as _pace
 from telegram import tg_send
 
 load_dotenv()
@@ -106,10 +107,7 @@ def compute_stats(rows) -> dict | None:
 # ── Formatting helpers ────────────────────────────────────────────────────────
 
 def fmt_pace(s: float | None) -> str:
-    if not s:
-        return "—"
-    m, sec = divmod(int(s), 60)
-    return f"{m}:{sec:02d} /км"
+    return _pace(s, " /км")
 
 
 def fmt_val(v, unit="", decimals=1) -> str:

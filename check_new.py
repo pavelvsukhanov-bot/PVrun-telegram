@@ -17,9 +17,8 @@ from dotenv import load_dotenv
 import archive
 import cardiac_drift
 import threshold
-from garminconnect.activity_details import parse_activity_detail_metrics
 import weather
-from garmin_sync import fetch_activities, is_run, parse_activity
+from garmin_sync import activity_samples, fetch_activities, is_run, parse_activity
 from plan_sources import easy_hr_max, garmin_client
 from telegram import format_run, tg_send
 
@@ -76,8 +75,7 @@ def threshold_advice(client, act: dict, state: dict) -> list[tuple[str, str]]:
         if not lt:
             return []
         # Only work intervals are evidence: a high max HR from strides on an easy run is not
-        samples = parse_activity_detail_metrics(client.get_activity_details(str(act["activityId"])))
-        if not threshold.work_reps(samples, lt):
+        if not threshold.work_reps(activity_samples(client, act["activityId"]), lt):
             return []
         finding = threshold.review(client, date.today())
     except Exception as exc:
@@ -107,10 +105,9 @@ def main() -> None:
     for act in runs:
         row = parse_activity(act)
         if row["activity_id"] in sent_ids:
-            print(f"  Skip (already sent): {row['start_time'][:10]}  {row['name']}")
             continue
 
-        print(f"  New run: {row['start_time'][:10]}  {(row['distance_m'] or 0)/1000:.2f} km  {row['name']}")
+        print(f"  New run: {row['activity_id']}")   # IDs only: Actions logs of this public repo are public
         # Optional: a run is still reported if its detail data is unavailable
         easy_max = easy_max or easy_hr_max()
         drift = cardiac_drift.for_activity(client, row["activity_id"], row["name"] or "",
