@@ -1,5 +1,5 @@
 # Pinned: Garmin auth changes often between releases. Upgrade deliberately
 # and re-run setup_tokens.py locally before bumping this.
-garminconnect==0.3.22
+garminconnect[workout]==0.3.22   # [workout]: pydantic for the watch workout models (optional since 0.3.2x)
 python-dotenv>=1.0.0
 requests>=2.31.0
