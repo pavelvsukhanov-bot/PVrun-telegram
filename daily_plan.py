@@ -20,7 +20,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from statistics import mean
+from statistics import mean, median
 
 import coach
 import watch_workout
@@ -183,6 +183,70 @@ def race_vdot(snap: Snapshot, today: date) -> tuple[float, str] | None:
         return None
     a = races[-1]
     return coach.vdot(a["km"] * 1000, a["min"] * 60), f"{a['km']:.1f} км {a['date']:%d.%m}"
+
+
+# Fitness from recent threshold work, for when the last race undersells it (a race run
+# conservatively, or none for months). Daniels' threshold pace is the pace at the
+# lactate threshold, so steady stretches at threshold HR give VDOT = VO2(v_T) / 0.88.
+TEMPO_LOOKBACK_DAYS = 42
+TEMPO_MIN_S = 8 * 60            # HR needs minutes to settle; shorter stretches overshoot
+TEMPO_HR_BAND = (-6, 8)         # settled HR around LTHR (bpm): threshold-intensity work
+TEMPO_MIN_STRETCHES = 2
+TEMPO_MAX_GAIN = 4              # VDOT points above the race value: more is likely a GPS/HR glitch
+
+
+def threshold_stretches(samples: list[dict], lt_hr: int, rest_hr: float) -> list[float]:
+    """Speeds (m/s) of continuous ≥8-min stretches at threshold HR, projected to LTHR along
+    the heart-rate reserve: v × (LTHR − rest) / (HR − rest). Grade-adjusted, 30-s buckets.
+    HR drift over a stretch raises HR at the same pace, so the projection errs slow."""
+    buckets: dict[int, list] = {}
+    for x in samples:
+        v, h = x.get("directGradeAdjustedSpeed") or x.get("directSpeed"), x.get("directHeartRate")
+        if v and h:
+            buckets.setdefault(int((x.get("sumMovingDuration") or 0) // 30), []).append((v, h))
+    lo, hi = lt_hr + TEMPO_HR_BAND[0], lt_hr + TEMPO_HR_BAND[1]
+    out, cur, prev = [], [], None
+    for k, b in sorted(buckets.items()) + [(None, [])]:     # sentinel closes the last stretch
+        v, h = (mean(x[0] for x in b), mean(x[1] for x in b)) if b else (0, 0)
+        if k is not None and lo <= h <= hi and v >= 2.5 and (not cur or k == prev + 1):
+            cur.append((v, h))
+        else:
+            if len(cur) * 30 >= TEMPO_MIN_S:
+                sv, sh = mean(x[0] for x in cur), mean(x[1] for x in cur)
+                out.append(sv * (lt_hr - rest_hr) / (sh - rest_hr))
+            cur = [(v, h)] if k is not None and lo <= h <= hi and v >= 2.5 else []
+        prev = k
+    return out
+
+
+def tempo_vdot(snap: Snapshot, today: date) -> tuple[float, int] | None:
+    """VDOT from threshold stretches of the last 6 weeks (median) and how many there were."""
+    if not snap.lt_hr or not snap.rest_hr:
+        return None
+    speeds = []
+    for a in snap.acts:
+        if (a["sport"] != "running" or a.get("race") or not a.get("id")
+                or not 0 < (today - a["date"]).days <= TEMPO_LOOKBACK_DAYS
+                or (a.get("max_hr") or 0) < snap.lt_hr + TEMPO_HR_BAND[0]):
+            continue    # never reached threshold HR: skip the detail download
+        try:
+            speeds += threshold_stretches(activity_samples(garmin_client(), a["id"]), snap.lt_hr, snap.rest_hr)
+        except Exception as exc:
+            print(f"Tempo VDOT: details unavailable for {a['id']}: {exc!r}")
+    if len(speeds) < TEMPO_MIN_STRETCHES:
+        return None
+    return coach.vdot_from_threshold(median(speeds)), len(speeds)
+
+
+def pace_vdot(snap: Snapshot, today: date) -> tuple[float, str] | None:
+    """VDOT for training paces: the latest race, raised by recent threshold work when that
+    shows more (a race is a floor: it can be run below capacity, never above)."""
+    race, tempo = race_vdot(snap, today), tempo_vdot(snap, today)
+    if not tempo or (race and tempo[0] <= race[0]):
+        return race
+    vd = min(tempo[0], race[0] + TEMPO_MAX_GAIN) if race else tempo[0]
+    label = f"пороговые отрезки за {TEMPO_LOOKBACK_DAYS // 7} нед.: {tempo[1]}"
+    return vd, label + (f"; забег {race[1]} — {race[0]:.0f}" if race else "")
 
 
 def quality_done(snap: Snapshot, today: date, p: dict | None, z: dict) -> dict[str, date]:
@@ -370,7 +434,7 @@ def main() -> None:
         body = [f"Отдых или 20–30 мин совсем легко, пульс до {zones['recovery_max']}."]
         ours = "rest"
     else:
-        rv = race_vdot(snap, today)
+        rv = pace_vdot(snap, today)
         p = coach.paces(rv[0]) if rv else None
         plan = coach.session(today, snap.acts, readiness.level, readiness.quality_ok, readiness.long_ok,
                              quality_done(snap, today, p, zones), p)

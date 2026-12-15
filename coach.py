@@ -105,6 +105,14 @@ def _pace_at_vo2(vo2: float) -> float:     # s/km
     return 60000 / v
 
 
+T_SHARE = 0.88     # Daniels: threshold pace runs at 88% of VDOT
+
+
+def vdot_from_threshold(speed: float) -> float:
+    """VDOT whose Daniels threshold pace is this speed (m/s): the inverse of paces()["t"]."""
+    return _vo2(speed * 60) / T_SHARE
+
+
 def race_seconds(vd: float, meters: float) -> float:
     lo, hi = 60.0, 600 * 60.0
     for _ in range(60):                    # time where the race's demand meets VDOT × sustainable share
@@ -119,7 +127,7 @@ def race_seconds(vd: float, meters: float) -> float:
 def paces(vd: float) -> dict[str, tuple[float, float]]:
     """Daniels training paces, s/km (fast, slow) per watch zone."""
     m = race_seconds(vd, 42195) / 42.195
-    t, i = _pace_at_vo2(0.88 * vd), _pace_at_vo2(0.975 * vd)
+    t, i = _pace_at_vo2(T_SHARE * vd), _pace_at_vo2(0.975 * vd)
     return {"e": (_pace_at_vo2(0.74 * vd), _pace_at_vo2(0.65 * vd)), "m": (m, m), "t": (t, t), "v": (i, i)}
 
 

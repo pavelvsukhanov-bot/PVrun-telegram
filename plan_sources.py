@@ -74,6 +74,7 @@ class Snapshot:
     acwr: float | None = None                            # acute:chronic load
     garmin_readiness: str = ""                           # Garmin's own score, for comparison only
     lt_hr: int | None = None                             # lactate threshold HR
+    rest_hr: float | None = None                         # resting HR, 30-day mean
     plan_info: str = ""                                  # active Garmin plan today, e.g. "база, нед. 1/25"
     plan_today: list[dict] = field(default_factory=list) # Garmin plan sessions for today (empty = rest)
     races: list[dict] = field(default_factory=list)      # race events around today: date, title, km
@@ -182,6 +183,7 @@ def garmin_snapshot(today: date) -> Snapshot:
     if today in rhr and len(base) >= 7:
         snap.signals.append(rhr_signal(rhr[today], mean(base)))
     rest = mean(base) if base else 50
+    snap.rest_hr = mean(base) if base else None
     hr_max = max((a.get("max_hr") or 0 for a in acts), default=0)
     if hr_max > rest + 40:
         snap.acwr = coach.load_ratio(snap.acts, today, rest, hr_max)
