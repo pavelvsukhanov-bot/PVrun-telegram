@@ -120,6 +120,18 @@ def rhr_signal(today_hr: float, norm: float) -> Signal:
 
 # ── Garmin (primary) ─────────────────────────────────────────────────────────
 
+def garmin_lt_hr(c) -> int | None:
+    """Threshold HR the athlete's running zones are built on, when they are LT-based
+    (set by hand, e.g. after an independent check); else Garmin's detected LTHR."""
+    try:
+        z = next((x for x in c.get_heart_rate_zones_v2() or [] if x.get("sport") == "RUNNING"), None)
+        if z and z.get("trainingMethod") == "LACTATE_THRESHOLD" and z.get("lactateThresholdHeartRateUsed"):
+            return z["lactateThresholdHeartRateUsed"]
+    except Exception as exc:
+        print(f"Garmin HR zones unavailable: {exc!r}")
+    return ((c.get_lactate_threshold() or {}).get("speed_and_heart_rate") or {}).get("heartRate")
+
+
 def garmin_snapshot(today: date) -> Snapshot:
     """Raises (or exits) if Garmin is unavailable; the caller falls back to Tredict."""
     c = garmin_client()
@@ -189,8 +201,7 @@ def garmin_snapshot(today: date) -> Snapshot:
         snap.acwr = coach.load_ratio(snap.acts, today, rest, hr_max)
 
     try:
-        lt = (c.get_lactate_threshold() or {}).get("speed_and_heart_rate") or {}
-        snap.lt_hr = lt.get("heartRate")
+        snap.lt_hr = garmin_lt_hr(c)
     except Exception as exc:
         print(f"Garmin lactate threshold unavailable: {exc!r}")
     try:
@@ -342,7 +353,7 @@ def easy_hr_max() -> int | None:
     """Top of the athlete's easy HR zone (Tredict zones, else from Garmin's LT); None if unknown."""
     lt = None
     try:
-        lt = ((garmin_client().get_lactate_threshold() or {}).get("speed_and_heart_rate") or {}).get("heartRate")
+        lt = garmin_lt_hr(garmin_client())
     except (Exception, SystemExit) as exc:
         print(f"Garmin lactate threshold unavailable: {exc!r}")
     try:

@@ -15,7 +15,7 @@ import sys
 from datetime import datetime, timezone
 
 import watch_workout
-from plan_sources import garmin_client, hr_zones, local_date_at, local_offset
+from plan_sources import garmin_client, garmin_lt_hr, hr_zones, local_date_at, local_offset
 from telegram import tg_call, tg_send
 
 
@@ -53,7 +53,7 @@ def main() -> None:
     client = garmin_client()
     lt_hr = None
     try:
-        lt_hr = ((client.get_lactate_threshold() or {}).get("speed_and_heart_rate") or {}).get("heartRate")
+        lt_hr = garmin_lt_hr(client)
     except Exception as exc:
         print(f"Garmin lactate threshold unavailable: {exc!r}")
     zones, _ = hr_zones(lt_hr)
